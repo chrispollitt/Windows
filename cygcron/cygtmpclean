@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""cygtmpclean -- the housekeeping a standard Linux distro does for you, for Cygwin.
+r"""cygtmpclean -- the housekeeping a standard Linux distro does for you, for Cygwin.
 
 Meant to be run daily from cron (see `crontab`), e.g.   @daily  /usr/local/bin/cygtmpclean
 
@@ -11,6 +11,8 @@ Meant to be run daily from cron (see `crontab`), e.g.   @daily  /usr/local/bin/c
   core   *.stackdump (Cygwin's core dump) older than 7d in $HOME
   cache  man-db's cron job:  old cached man pages in /var/cache/man
   user   (off by default) trash and thumbnail caches in $HOME
+  win    (off in the daily run; use --only win, e.g. weekly) Windows' own per-user temp folder
+         %LOCALAPPDATA%\Temp (7d) and CrashDumps (30d): the gap Storage Sense leaves.  Never touches a file any process has open.
 
 Safe by design: only the configured roots are touched, and only roots under /tmp, /var/{tmp,log,cache,
 run,lock,spool,crash,backups}, /run or $HOME/.cache|.local/share/Trash; symlinks are never followed
@@ -18,7 +20,7 @@ and other filesystems are never entered; files that are in use (Windows refuses 
 skipped.  Nothing outside those roots is ever changed.
 
 Options:  -n  dry run: show what would happen, change nothing     -v  list every action
-          -c FILE  config (default /etc/cygtmpclean.conf, optional)   --only a,b  run just these modules
+          -c FILE  config (default /etc/cygtmpclean.conf, optional)   --only a,b  run just these modules (even if disabled)
           --show-config  print the effective configuration
 Writes a one-line summary per run to /var/log/cygtmpclean.log; prints only errors unless -v/-n.
 """
@@ -48,6 +50,10 @@ DEFAULTS = {
     "core": {"enabled": "yes", "paths": "~", "patterns": "*.stackdump", "maxage": "7d", "depth": "1"},
     "cache": {"enabled": "yes", "paths": "/var/cache/man:30d", "patterns": "*.gz"},
     "user": {"enabled": "no", "paths": "~/.local/share/Trash:30d ~/.cache/thumbnails:30d"},
+    # Windows' own per-user temp files.  Off in the daily run; the weekly cron entry uses --only win.
+    # (not %TEMP%: Cygwin's login shell sets TEMP=/tmp, so it differs between a shell and Task Scheduler)
+    "win": {"enabled": "no", "paths": "%LOCALAPPDATA%/Temp:7d %LOCALAPPDATA%/CrashDumps:30d:*.dmp,*.mdmp",
+            "exclude": "_MEI* Low claude", "max_remove_mib": "2048"},
 }
 ALLOWED = ("/tmp", "/var/tmp", "/var/log", "/var/cache", "/var/run", "/run", "/var/lock", "/var/spool",
            "/var/crash", "/var/backups")
@@ -99,6 +105,57 @@ def expand(path):
     return os.path.expanduser(path) if path.startswith("~") else path
 
 
+def _setup_inuse():
+    """-> function(path) True if any process has the file open, or None if we cannot tell.
+    Cygwin's unlink() deletes a file even while a Windows program has it open (when that program
+    opened it with FILE_SHARE_DELETE, which most do).  Opening it for read with *no* sharing fails
+    if anything else has it open at all, so that is used as the "in use" test (verified against
+    handles opened with every sharing mode)."""
+    try:
+        import ctypes
+        k = ctypes.CDLL("kernel32.dll")
+        k.CreateFileW.restype = ctypes.c_void_p
+        k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                  ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        root_w = subprocess.check_output(["cygpath", "-w", "/"]).decode().strip().rstrip("\\")
+    except (ImportError, OSError, subprocess.SubprocessError, AttributeError):
+        return None
+    invalid = ctypes.c_void_p(-1).value
+
+    def winpath(p):
+        if p.startswith("/cygdrive/"):
+            parts = p.split("/", 3)
+            w = parts[2].upper() + ":\\" + (parts[3].replace("/", "\\") if len(parts) > 3 else "")
+        else:
+            w = root_w + p.replace("/", "\\")
+        return "\\\\?\\" + w if len(w) > 240 else w
+
+    def in_use(path):
+        h = k.CreateFileW(winpath(path), 0x80000000, 0, None, 3, 0x80, None)
+        if h in (None, invalid):
+            return True                       # any failure: treat as in use (the safe direction)
+        k.CloseHandle(h)
+        return False
+
+    try:                                      # self-test: must say "free" when closed, "in use" when open
+        import tempfile
+        fd, probe = tempfile.mkstemp(prefix="cygtmpclean-probe.", dir="/tmp")
+        os.close(fd)
+        try:
+            ok = not in_use(probe)
+            with open(probe, "rb"):
+                ok = ok and in_use(probe)
+        finally:
+            os.unlink(probe)
+        return in_use if ok else None
+    except Exception:
+        return None
+
+
+INUSE = _setup_inuse()
+
+
 def root_ok(path):
     """Refuse any cleanup root that is not an ordinary, expected temp/cache/log location."""
     home = os.path.expanduser("~")
@@ -123,8 +180,21 @@ def is_old(st, cutoff):
 class Cleaner:
     def __init__(self, dry, verbose, stats, say):
         self.dry, self.verbose, self.stats, self.say = dry, verbose, stats, say
+        self.budget = None                    # absolute cap on stats.bytes while set (safety valve)
+        self.tripped = False
 
     def _rm(self, path, st, label):
+        if stat.S_ISREG(st.st_mode) and INUSE is not None and INUSE(path):
+            self.stats.busy += 1
+            if self.verbose:
+                self.say("skip (in use) %s%s" % (label, path))
+            return False
+        if self.budget is not None and self.stats.bytes + st.st_size > self.budget:
+            if not self.tripped:
+                self.tripped = True
+                self.stats.notes.append("removal limit reached; stopped deleting (raise max_remove_mib "
+                                        "if that is intended)")
+            return False
         if self.verbose or self.dry:
             self.say("%s %s%s" % ("would remove" if self.dry else "remove", label, path))
         if self.dry:
@@ -221,6 +291,44 @@ def mod_user(cp, cl, st):
             st.notes.append("user: refusing root %s" % path)
             continue
         cl.tree(P(path), parse_age(age or "30d"))
+
+
+def _posix(v):
+    try:
+        out = subprocess.check_output(["cygpath", "-u", v], stderr=subprocess.DEVNULL).decode().strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.rstrip("/") or None
+
+
+def mod_win(cp, cl, st):
+    """Windows' per-user temp files.  The only locations it can ever touch are %LOCALAPPDATA%\\Temp and
+    %LOCALAPPDATA%\\CrashDumps, where %LOCALAPPDATA% must be <profile>\\AppData\\Local; a config entry
+    that expands to anything else (a custom TEMP, a typo) is refused.  Files that any process has open
+    are never deleted, so this module will not run at all if that check is unavailable."""
+    c = cp["win"]
+    if INUSE is None:
+        st.notes.append("win: in-use check unavailable; module skipped")
+        return
+    prof, local = _posix(os.environ.get("USERPROFILE", "")), _posix(os.environ.get("LOCALAPPDATA", ""))
+    if not prof or not local or local.lower() != prof.lower() + "/appdata/local":
+        st.notes.append("win: cannot establish %LOCALAPPDATA% under the user profile; module skipped")
+        return
+    allowed = {local.lower() + "/temp", local.lower() + "/crashdumps"}
+    excl = words(c["exclude"])
+    cl.budget = st.bytes + int(float(c["max_remove_mib"]) * 1048576)
+    try:
+        for item in c["paths"].split():                # whitespace only: a pattern list uses commas
+            parts = item.split(":")
+            spec = re.sub(r"%([A-Za-z0-9_]+)%", lambda m: os.environ.get(m.group(1), m.group(0)), parts[0])
+            root = _posix(spec)
+            if not root or root.lower() not in allowed or not os.path.isdir(root) or os.path.islink(root):
+                st.notes.append("win: refusing root %s" % parts[0])
+                continue
+            pats = words(parts[2]) if len(parts) > 2 else None
+            cl.tree(root, parse_age(parts[1] if len(parts) > 1 else "7d"), exclude=excl, patterns=pats)
+    finally:
+        cl.budget = None
 
 
 def mod_core(cp, cl, st):
@@ -389,7 +497,7 @@ def main():
     ap.add_argument("-n", "--dry-run", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("-c", dest="conf", default="/etc/cygtmpclean.conf")
-    ap.add_argument("--only", help="comma-separated modules: tmp,log,run,core,cache,user")
+    ap.add_argument("--only", help="comma-separated modules: tmp,log,run,core,cache,user,win")
     ap.add_argument("--show-config", action="store_true")
     a = ap.parse_args()
     cp = load_config(a.conf)
@@ -420,7 +528,7 @@ def main():
     except (OSError, ValueError):
         state = {}
     ran = []
-    for name in ("tmp", "log", "run", "core", "cache", "user"):
+    for name in ("tmp", "log", "run", "core", "cache", "user", "win"):
         if want is not None and name not in want:
             continue
         if want is None and not yes(cp[name]["enabled"]):

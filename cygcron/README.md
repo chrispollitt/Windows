@@ -101,6 +101,7 @@ elevated run, as that needs a UAC prompt.*
 | `core` | `*.stackdump` older than 7d in `$HOME` | on |
 | `cache` | cached `*.gz` man pages in `/var/cache/man` older than 30d (man-db cron job; `index.db` is kept) | on |
 | `user` | `~/.local/share/Trash`, `~/.cache/thumbnails` older than 30d | off |
+| `win` | Windows' own `%LOCALAPPDATA%\Temp` (7d) and `CrashDumps` `*.dmp` (30d); see below | weekly entry only |
 
 `cygtmpclean -n` (dry run), `-v` (list every action), `--only tmp,log`, `--show-config`; settings in
 `/etc/cygtmpclean.conf` (see `cygtmpclean.conf`). One summary line per run goes to
@@ -123,6 +124,30 @@ and a file that is in use (Windows refuses the delete) is skipped and counted.
 * Log rotation renames the file, or if Windows won't (log held open) copies then truncates.
   `lastlog`, `wtmp`, `utmp`, `faillog`, `btmp` are never rotated.
 * Not included: `updatedb`, package-cache cleaning (`/var/cache/setup`), `mandb` rebuilds.
+
+## Windows temp files (`--only win`)
+
+Storage Sense is on here but set to run only "when disk space is low" (never, with 140+ GB free; last
+run 2024-11-02), and no Windows tool ages out `%LOCALAPPDATA%\Temp`. `./install.sh enable-wincleanup`
+adds a weekly entry (`45 3 * * 0 cygtmpclean --only win`) that does it. It is deliberately narrower
+than the Cygwin side:
+
+* **Two folders only**: `%LOCALAPPDATA%\Temp` (7 days) and `%LOCALAPPDATA%\CrashDumps` (`*.dmp`,
+  `*.mdmp`, 30 days). The roots come from your real environment and must sit under
+  `<profile>\AppData\Local`; any other path in the config (or an odd `TEMP`) is refused. It uses
+  `%LOCALAPPDATA%\Temp`, not `%TEMP%`, because Cygwin's login shell sets `TEMP=/tmp`.
+* **Never deletes a file any process has open.** Cygwin's `rm` *will* delete a file a Windows program
+  has open if the program opened it with `FILE_SHARE_DELETE` (tested: it did), so before every delete
+  the file is opened with no sharing, which fails if anything else has it open (tested against all
+  three sharing modes). If that check cannot run, the module does not run.
+* **Skips** `_MEI*` (PyInstaller apps), `Low`, and `claude` (Claude Code's own scratch area).
+* **Safety valve**: stops after `max_remove_mib` (2 GiB) in one run and says so in the log.
+* Runs as you, **not elevated**, so `C:\Windows\Temp` (admin-only) is out of scope, as are the Recycle
+  Bin, Downloads, browser caches and Windows Update files; Storage Sense and Disk Cleanup own those.
+* Age is mtime/ctime, like the rest (see above); a file copied in with an old mtime waits 7 days.
+
+First dry run on this machine: 184 files and about 3,700 mostly empty directories, 112 MiB (old Word
+diagnostic logs, crash dumps of explorer/Word/TFS); it skipped one file in use.
 
 ## Tests
 
