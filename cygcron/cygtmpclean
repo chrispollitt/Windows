@@ -1,0 +1,462 @@
+#!/usr/bin/python3
+"""cygtmpclean -- the housekeeping a standard Linux distro does for you, for Cygwin.
+
+Meant to be run daily from cron (see `crontab`), e.g.   @daily  /usr/local/bin/cygtmpclean
+
+  tmp    systemd-tmpfiles-clean:  delete files/dirs in /tmp (10d) and /var/tmp (30d) that have not
+         been accessed, modified or changed for that long; empty old directories go too
+  log    logrotate:  rotate and gzip files in /var/log (weekly, or when over a size), keep 4,
+         drop archives older than maxage
+  run    stale /var/run/*.pid files and stale X11 lock files/sockets of dead servers
+  core   *.stackdump (Cygwin's core dump) older than 7d in $HOME
+  cache  man-db's cron job:  old cached man pages in /var/cache/man
+  user   (off by default) trash and thumbnail caches in $HOME
+
+Safe by design: only the configured roots are touched, and only roots under /tmp, /var/{tmp,log,cache,
+run,lock,spool,crash,backups}, /run or $HOME/.cache|.local/share/Trash; symlinks are never followed
+and other filesystems are never entered; files that are in use (Windows refuses to delete them) are
+skipped.  Nothing outside those roots is ever changed.
+
+Options:  -n  dry run: show what would happen, change nothing     -v  list every action
+          -c FILE  config (default /etc/cygtmpclean.conf, optional)   --only a,b  run just these modules
+          --show-config  print the effective configuration
+Writes a one-line summary per run to /var/log/cygtmpclean.log; prints only errors unless -v/-n.
+"""
+import argparse
+import configparser
+import fnmatch
+import gzip
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+
+DEFAULTS = {
+    "general": {"log": "/var/log/cygtmpclean.log", "state": "/var/lib/cygtmpclean/state.json",
+                "age_by": "mtime ctime"},          # any of: atime mtime ctime
+    "tmp": {"enabled": "yes", "paths": "/tmp:10d /var/tmp:30d",
+            "exclude": ".X11-unix .ICE-unix .XIM-unix .font-unix .Test-unix .X*-lock lost+found "
+                       "systemd-private-*"},
+    "log": {"enabled": "yes", "dir": "/var/log", "rotate": "4", "period": "7d", "maxsize": "10M",
+            "compress": "yes", "maxage": "120d",
+            "exclude": "lastlog faillog utmp wtmp btmp *.gz *.bz2 *.xz *.zip *.old *~ *.[0-9] *.[0-9][0-9]"},
+    "run": {"enabled": "yes", "dirs": "/var/run /run", "x11": "yes"},
+    "core": {"enabled": "yes", "paths": "~", "patterns": "*.stackdump", "maxage": "7d", "depth": "1"},
+    "cache": {"enabled": "yes", "paths": "/var/cache/man:30d"},
+    "user": {"enabled": "no", "paths": "~/.local/share/Trash:30d ~/.cache/thumbnails:30d"},
+}
+ALLOWED = ("/tmp", "/var/tmp", "/var/log", "/var/cache", "/var/run", "/run", "/var/lock", "/var/spool",
+           "/var/crash", "/var/backups")
+ROOT = os.environ.get("CYGTMPCLEAN_ROOT", "")            # test hook: prefix for every path
+NOW = float(os.environ.get("CYGTMPCLEAN_NOW", "0")) or time.time()   # test hook: pretend clock
+
+
+class Stats:
+    def __init__(self):
+        self.files = self.dirs = self.bytes = self.busy = self.rotated = self.pruned = self.pids = 0
+        self.notes = []
+
+
+def parse_age(s):
+    m = re.fullmatch(r"\s*(\d+)\s*([smhdw]?)\s*", s)
+    if not m:
+        raise ValueError("bad age '%s' (use e.g. 90m, 12h, 10d, 2w)" % s)
+    return int(m.group(1)) * {"": 86400, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2)]
+
+
+def parse_size(s):
+    m = re.fullmatch(r"\s*(\d+)\s*([kKmMgG]?)[bB]?\s*", s)
+    if not m:
+        raise ValueError("bad size '%s' (use e.g. 500k, 10M)" % s)
+    return int(m.group(1)) * {"": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[m.group(2).lower()]
+
+
+def words(s):
+    return s.replace(",", " ").split()
+
+
+def yes(s):
+    return str(s).strip().lower() in ("1", "yes", "true", "on", "y")
+
+
+def load_config(path):
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read_dict(DEFAULTS)
+    if path and os.path.exists(P(path)):
+        cp.read(P(path))
+    return cp
+
+
+def P(path):
+    return ROOT + path if ROOT else path
+
+
+def expand(path):
+    return os.path.expanduser(path) if path.startswith("~") else path
+
+
+def root_ok(path):
+    """Refuse any cleanup root that is not an ordinary, expected temp/cache/log location."""
+    home = os.path.expanduser("~")
+    if path == home:                         # $HOME itself is only for the (depth-limited) core module
+        return "home"
+    allowed = ALLOWED + (home + "/.cache", home + "/.local/share/Trash")
+    return any(path == a or path.startswith(a + "/") for a in allowed)
+
+
+# ---------------------------------------------------------------------------- age-based cleaning
+
+AGE_ATTRS = ("st_mtime", "st_ctime")
+
+
+def is_old(st, cutoff):
+    """Old only if every timestamp in `age_by` is before the cutoff (the youngest one decides).
+    systemd-tmpfiles also counts atime, but on Windows virus scanners and indexers bump atime on
+    files nobody uses, which would keep old files forever; so the default is mtime + ctime."""
+    return max(getattr(st, a) for a in AGE_ATTRS) < cutoff
+
+
+class Cleaner:
+    def __init__(self, dry, verbose, stats, say):
+        self.dry, self.verbose, self.stats, self.say = dry, verbose, stats, say
+
+    def _rm(self, path, st, label):
+        if self.verbose or self.dry:
+            self.say("%s %s%s" % ("would remove" if self.dry else "remove", label, path))
+        if self.dry:
+            self._count(st)
+            return True
+        try:
+            (os.rmdir if stat.S_ISDIR(st.st_mode) else os.unlink)(path)
+        except OSError as e:
+            self.stats.busy += 1
+            if self.verbose:
+                self.say("  skipped (%s)" % e.strerror)
+            return False
+        self._count(st)
+        return True
+
+    def _count(self, st):
+        if stat.S_ISDIR(st.st_mode):
+            self.stats.dirs += 1
+        else:
+            self.stats.files += 1
+            self.stats.bytes += st.st_size
+
+    def tree(self, root, max_age, exclude=(), patterns=None, depth=None, keep_root=True):
+        """Remove old entries under root.  patterns: only names matching these.  depth: max levels."""
+        try:
+            rst = os.lstat(root)
+        except OSError:
+            return
+        if not stat.S_ISDIR(rst.st_mode):
+            return
+        cutoff = NOW - max_age
+        dev = rst.st_dev
+
+        def walk(d, rel, level):
+            try:
+                names = os.listdir(d)
+            except OSError:
+                return False
+            remaining = len(names)
+            for name in names:
+                relp = rel + name
+                if any(fnmatch.fnmatch(name, x) or fnmatch.fnmatch(relp, x) for x in exclude):
+                    continue
+                path = os.path.join(d, name)
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if st.st_dev != dev or (depth is not None and level >= depth):
+                        continue
+                    if walk(path, relp + "/", level + 1) and is_old(st, cutoff) and patterns is None:
+                        if self._rm(path, st, "dir  "):
+                            remaining -= 1
+                    continue
+                if patterns is not None and not any(fnmatch.fnmatch(name, x) for x in patterns):
+                    continue
+                if is_old(st, cutoff) and self._rm(path, st, ""):
+                    remaining -= 1
+            return remaining <= 0
+
+        walk(root, "", 1)
+
+
+# ---------------------------------------------------------------------------- modules
+
+def mod_tmp(cp, cl, st):
+    excl = words(cp["tmp"]["exclude"])
+    for item in words(cp["tmp"]["paths"]):
+        path, _, age = item.partition(":")
+        path = expand(path)
+        if not root_ok(path) or root_ok(path) == "home":
+            st.notes.append("tmp: refusing root %s" % path)
+            continue
+        cl.tree(P(path), parse_age(age or "10d"), exclude=excl)
+
+
+def mod_cache(cp, cl, st):
+    for item in words(cp["cache"]["paths"]):
+        path, _, age = item.partition(":")
+        path = expand(path)
+        if not root_ok(path) or root_ok(path) == "home":
+            st.notes.append("cache: refusing root %s" % path)
+            continue
+        cl.tree(P(path), parse_age(age or "30d"))
+
+
+def mod_user(cp, cl, st):
+    for item in words(cp["user"]["paths"]):
+        path, _, age = item.partition(":")
+        path = expand(path)
+        if not root_ok(path) or root_ok(path) == "home":
+            st.notes.append("user: refusing root %s" % path)
+            continue
+        cl.tree(P(path), parse_age(age or "30d"))
+
+
+def mod_core(cp, cl, st):
+    c = cp["core"]
+    for path in words(c["paths"]):
+        path = expand(path)
+        if not root_ok(path):
+            st.notes.append("core: refusing root %s" % path)
+            continue
+        cl.tree(P(path), parse_age(c["maxage"]), patterns=words(c["patterns"]), depth=int(c["depth"]))
+
+
+def live_pids():
+    """Cygwin and Windows pids currently running, or None if we cannot tell (then we do nothing)."""
+    try:
+        out = subprocess.run(["ps", "-W"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    pids = set()
+    for line in out.decode("utf-8", "replace").splitlines()[1:]:
+        parts = line.split()
+        pids.update(int(p) for p in parts[:4] if p.isdigit())     # PID PPID PGID WINPID
+    return pids or None
+
+
+def read_pid(path):
+    try:
+        with open(path, "r", errors="replace") as f:
+            m = re.match(r"\s*(\d+)", f.read(64))
+        return int(m.group(1)) if m else None
+    except OSError:
+        return None
+
+
+def mod_run(cp, cl, st):
+    pids = live_pids()
+    if pids is None:
+        st.notes.append("run: cannot list processes (ps -W); skipped")
+        return
+    stale = []
+    for d in words(cp["run"]["dirs"]):
+        if not root_ok(d):
+            st.notes.append("run: refusing %s" % d)
+            continue
+        try:
+            names = os.listdir(P(d))
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(P(d), n)
+            if n.endswith(".pid") and os.path.isfile(p) and not os.path.islink(p):
+                pid = read_pid(p)
+                if pid is not None and pid not in pids and NOW - os.lstat(p).st_mtime > 3600:
+                    stale.append((p, None))
+    if yes(cp["run"]["x11"]):
+        tmp = P("/tmp")
+        try:
+            names = os.listdir(tmp)
+        except OSError:
+            names = []
+        for n in names:
+            m = re.fullmatch(r"\.X(\d+)-lock", n)
+            if m:
+                pid = read_pid(os.path.join(tmp, n))
+                if pid is not None and pid not in pids:
+                    stale.append((os.path.join(tmp, n), None))
+                    sock = os.path.join(tmp, ".X11-unix", "X" + m.group(1))
+                    if os.path.lexists(sock):
+                        stale.append((sock, None))
+    for p, _ in stale:
+        try:
+            s = os.lstat(p)
+        except OSError:
+            continue
+        if cl._rm(p, s, "stale "):
+            st.pids += 1
+
+
+def mod_log(cp, cl, st, state, dry, verbose, say):
+    c = cp["log"]
+    root = P(c["dir"])
+    if not root_ok(c["dir"]) or root_ok(c["dir"]) == "home" or not os.path.isdir(root):
+        return
+    keep, period, maxsize = int(c["rotate"]), parse_age(c["period"]), parse_size(c["maxsize"])
+    maxage, compress, excl = parse_age(c["maxage"]), yes(c["compress"]), words(c["exclude"])
+    dev = os.lstat(root).st_dev
+    seen = set()
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if not os.path.islink(os.path.join(d, x))
+                   and os.lstat(os.path.join(d, x)).st_dev == dev]
+        for n in files:
+            path = os.path.join(d, n)
+            rel = os.path.relpath(path, root)
+            try:
+                s = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(s.st_mode):
+                continue
+            # our own rotated archives:  name.N  name.N.gz  -> age pruning only
+            m = re.fullmatch(r"(.+)\.(\d{1,2})(\.gz)?", n)
+            if m and os.path.exists(os.path.join(d, m.group(1))):
+                if NOW - s.st_mtime > maxage or int(m.group(2)) > keep:
+                    if cl._rm(path, s, "old log archive "):
+                        st.pruned += 1
+                continue
+            if any(fnmatch.fnmatch(n, x) or fnmatch.fnmatch(rel, x) for x in excl):
+                continue
+            seen.add(path)
+            if s.st_size == 0:
+                continue
+            last = state.get(path)
+            if last is None:
+                state[path] = NOW                      # first sighting starts the clock, as logrotate does
+                last = NOW
+            if s.st_size >= maxsize or (NOW - last >= period and s.st_mtime > last):
+                if rotate_one(path, keep, compress, dry, verbose, say, st):
+                    state[path] = NOW
+    for p in [p for p in state if p not in seen and not os.path.exists(p)]:
+        del state[p]
+
+
+def rotate_one(path, keep, compress, dry, verbose, say, st):
+    if verbose or dry:
+        say("%s %s" % ("would rotate" if dry else "rotate", path))
+    if dry:
+        st.rotated += 1
+        return True
+    ext = ".gz" if compress else ""
+    try:
+        for i in range(keep, 0, -1):                   # shift name.(i-1) -> name.i, dropping the oldest
+            for e in (".gz", ""):
+                src = "%s.%d%s" % (path, i - 1, e) if i > 1 else None
+                dst = "%s.%d%s" % (path, i, e)
+                if i == keep and os.path.exists(dst):
+                    os.unlink(dst)
+                if src and os.path.exists(src):
+                    os.replace(src, dst)
+        first = path + ".1"
+        try:
+            mode = stat.S_IMODE(os.lstat(path).st_mode)
+            os.replace(path, first)                    # the usual way: rename, then recreate empty
+            with open(path, "ab"):
+                pass
+            os.chmod(path, mode)
+        except OSError:                                # file in use (Windows): copy, then truncate
+            shutil.copy2(path, first)
+            with open(path, "r+b") as f:
+                f.truncate(0)
+        if compress:
+            with open(first, "rb") as fi, gzip.open(first + ".gz", "wb") as fo:
+                shutil.copyfileobj(fi, fo)
+            os.unlink(first)
+        st.rotated += 1
+        return True
+    except OSError as e:
+        st.busy += 1
+        st.notes.append("log: could not rotate %s (%s)" % (path, e.strerror))
+        return False
+
+
+# ---------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(prog="cygtmpclean", description=__doc__.split("\n\n")[0])
+    ap.add_argument("-n", "--dry-run", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("-c", dest="conf", default="/etc/cygtmpclean.conf")
+    ap.add_argument("--only", help="comma-separated modules: tmp,log,run,core,cache,user")
+    ap.add_argument("--show-config", action="store_true")
+    a = ap.parse_args()
+    cp = load_config(a.conf)
+    if a.show_config:
+        for sec in cp.sections():
+            print("[%s]" % sec)
+            for k, v in cp[sec].items():
+                print("%s = %s" % (k, v))
+            print()
+        return 0
+
+    def say(msg):
+        print(msg)
+
+    global AGE_ATTRS
+    attrs = tuple("st_" + w for w in words(cp["general"]["age_by"]) if w in ("atime", "mtime", "ctime"))
+    if not attrs:
+        print("cygtmpclean: general.age_by must name atime, mtime and/or ctime", file=sys.stderr)
+        return 2
+    AGE_ATTRS = attrs
+    st = Stats()
+    cl = Cleaner(a.dry_run, a.verbose, st, say)
+    want = set(words(a.only)) if a.only else None
+    state_path = P(cp["general"]["state"])
+    try:
+        with open(state_path) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    ran = []
+    for name in ("tmp", "log", "run", "core", "cache", "user"):
+        if want is not None and name not in want:
+            continue
+        if want is None and not yes(cp[name]["enabled"]):
+            continue
+        ran.append(name)
+        try:
+            if name == "log":
+                mod_log(cp, cl, st, state, a.dry_run, a.verbose, say)
+            else:
+                globals()["mod_" + name](cp, cl, st)
+        except (OSError, ValueError) as e:
+            st.notes.append("%s: %s" % (name, e))
+    if not a.dry_run:
+        try:
+            os.makedirs(os.path.dirname(state_path), exist_ok=True)
+            with open(state_path, "w") as f:
+                json.dump(state, f)
+        except OSError as e:
+            st.notes.append("cannot save state: %s" % e)
+    summary = ("%s%s: removed %d files, %d dirs (%.1f MiB); %d log(s) rotated, %d archive(s) pruned, "
+               "%d stale pid/lock; %d skipped (in use)"
+               % ("DRY RUN " if a.dry_run else "", "+".join(ran), st.files, st.dirs, st.bytes / 1048576.0,
+                  st.rotated, st.pruned, st.pids, st.busy))
+    if a.dry_run or a.verbose:
+        print(summary)
+    else:
+        try:
+            with open(P(cp["general"]["log"]), "a") as f:
+                f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW)), summary))
+                for n in st.notes:
+                    f.write("%s   note: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(NOW)), n))
+        except OSError as e:
+            print("cygtmpclean: cannot write log: %s" % e, file=sys.stderr)
+    for n in st.notes:
+        print("cygtmpclean: %s" % n, file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
