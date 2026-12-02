@@ -1,0 +1,92 @@
+#!/usr/bin/python3
+"""cygcron-run USER JOBID -- run one crontab job; started by a Windows scheduled task (see crontab).
+
+Gives the command cron's environment (HOME/LOGNAME/USER/SHELL from the passwd entry, a default
+PATH, then the crontab's own NAME=value lines), runs it with $SHELL -c from $HOME, and logs the
+outcome to /var/log/cygcron.log.  Output goes to the log; if the crontab sets MAILTO to a non-empty
+value and sendmail exists, it is mailed there instead.  (Vixie cron mails to the user by default;
+there is usually no working local MTA on Cygwin, so the default here is the log.)
+"""
+import datetime
+import json
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+SPOOL = os.environ.get("CYGCRON_SPOOL", "/var/spool/cron")
+LOG = os.environ.get("CYGCRON_LOG", "/var/log/cygcron.log")
+MAX_OUTPUT = 64 * 1024
+DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+
+def log(user, jid, msg, body=""):
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(LOG, "a", encoding="utf-8", errors="replace") as f:
+            f.write("%s %s[%s] %s\n" % (stamp, user, jid, msg))
+            if body:
+                f.write("".join("    | " + l + "\n" for l in body.rstrip("\n").split("\n")))
+    except OSError:
+        pass
+
+
+def mail(to, subject, body):
+    sm = shutil.which("sendmail") or "/usr/sbin/sendmail"
+    msg = "To: %s\nSubject: %s\nAuto-Submitted: auto-generated\n\n%s" % (to, subject, body)
+    p = subprocess.run([sm, "-t"], input=msg.encode("utf-8", "replace"), timeout=60,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.decode("utf-8", "replace").strip() or "sendmail rc=%d" % p.returncode)
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit("usage: cygcron-run USER JOBID")
+    user, jid = sys.argv[1:]
+    try:
+        with open(os.path.join(SPOOL, "jobs", user, jid + ".json")) as f:
+            job = json.load(f)
+        pw = pwd.getpwnam(user)
+    except (OSError, KeyError, ValueError) as e:
+        log(user, jid, "cannot load job: %s" % e)
+        sys.exit(1)
+
+    env = dict(os.environ)
+    env.update(HOME=pw.pw_dir, LOGNAME=user, USER=user, SHELL="/bin/sh", PATH=DEFAULT_PATH + ":" + env.get("PATH", ""))
+    env.update(job["env"])
+    shell = env["SHELL"]
+    mailto = job["env"].get("MAILTO")
+    cwd = env["HOME"] if os.path.isdir(env["HOME"]) else "/"
+
+    started = time.time()
+    log(user, jid, "START %s" % job["command"])
+    with tempfile.TemporaryFile() as out:
+        try:
+            feed = {"input": job["stdin"].encode()} if job["stdin"] else {"stdin": subprocess.DEVNULL}
+            p = subprocess.run([shell, "-c", job["command"]], cwd=cwd, env=env, stdout=out,
+                               stderr=subprocess.STDOUT, **feed)
+            rc = p.returncode
+        except OSError as e:
+            out.write(("cygcron-run: cannot run %s: %s\n" % (shell, e)).encode())
+            rc = 127
+        out.seek(0)
+        output = out.read(MAX_OUTPUT + 1).decode("utf-8", "replace")
+    if len(output) > MAX_OUTPUT:
+        output = output[:MAX_OUTPUT] + "\n[output truncated]\n"
+
+    # MAILTO unset: output goes to the log.  MAILTO="": discarded.  MAILTO=addr: mailed.
+    log(user, jid, "END rc=%d %.1fs" % (rc, time.time() - started), output if mailto is None else "")
+    if output.strip() and mailto:
+        try:
+            mail(mailto, "Cron <%s@%s> %s" % (user, os.environ.get("COMPUTERNAME", "cygwin"), job["command"][:80]), output)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            log(user, jid, "mail to %s failed (%s); output follows" % (mailto, e), output)
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

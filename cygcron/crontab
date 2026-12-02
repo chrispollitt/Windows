@@ -1,0 +1,587 @@
+#!/usr/bin/python3
+"""crontab -- cron-compatible crontab(1) for Cygwin, backed by the Windows Task Scheduler.
+
+There is no cron daemon.  `crontab file` parses a normal (Vixie-style) crontab, keeps a copy in
+the spool, and translates every entry into one or more Windows scheduled tasks under the task
+folder \\Cygcron\\<user>\\.  Each task starts `cygcron-run <user> <jobid>` (hidden, via Cygwin's
+run.exe), which runs the command with cron's environment rules and logs the result.
+
+Usage:  crontab [-u user] file | -        install a crontab from a file (or stdin)
+        crontab [-u user] -l | -e | -r [-i]  list / edit / remove
+        crontab -T [file]                  check syntax only
+        crontab -s                         show the scheduled tasks and their next/last run
+        crontab --sync                     re-create the tasks from the stored crontab
+        crontab --dry-run file [-v]        show what would be registered (-v: the XML)
+
+See README.md.  Only your own crontab is supported (no -u for other users).
+"""
+import argparse
+import csv
+import datetime
+import hashlib
+import io
+import json
+import os
+import pwd
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from xml.sax.saxutils import escape
+
+SHIM_VERSION = "1"    # bump when the generated task XML changes, so tasks get re-registered
+SPOOL = os.environ.get("CYGCRON_SPOOL", "/var/spool/cron")
+TASK_ROOT = os.environ.get("CYGCRON_TASKROOT", "\\Cygcron").rstrip("\\")
+HERE = os.path.dirname(os.path.realpath(__file__))
+RUNNER = os.environ.get("CYGCRON_RUNNER") or os.path.join(HERE, "cygcron-run")
+MAX_TRIGGERS_PER_TASK = 40       # Task Scheduler allows 48
+MAX_TRIGGERS_PER_JOB = 480
+
+MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+DOWS = "sun mon tue wed thu fri sat".split()
+MONTH_XML = ["January", "February", "March", "April", "May", "June", "July", "August",
+             "September", "October", "November", "December"]
+DOW_XML = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+ALIASES = {"@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *",
+           "@weekly": "0 0 * * 0", "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
+           "@hourly": "0 * * * *"}
+
+
+class CronError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------- parsing
+
+def parse_field(text, lo, hi, names=None, what="field"):
+    """-> (set of ints, starts_with_star).  dow passes hi=7; the caller folds 7 into 0."""
+    def conv(tok):
+        if names and tok.lower() in names:
+            return names[tok.lower()]
+        if not tok.isdigit():
+            raise CronError("bad %s value '%s'" % (what, tok))
+        return int(tok)
+
+    star = text.startswith("*")
+    vals = set()
+    for part in text.split(","):
+        if not part:
+            raise CronError("empty element in %s" % what)
+        step, had_step = 1, False
+        if "/" in part:
+            part, s = part.split("/", 1)
+            if not s.isdigit() or int(s) < 1:
+                raise CronError("bad step '%s' in %s" % (s, what))
+            step, had_step = int(s), True
+        if part == "*":
+            a, b = lo, hi
+        elif "-" in part:
+            x, y = part.split("-", 1)
+            a, b = conv(x), conv(y)
+        else:
+            a = conv(part)
+            b = hi if had_step else a
+        if not (lo <= a <= hi and lo <= b <= hi):
+            raise CronError("%s value out of range (%d-%d): %s" % (what, lo, hi, part))
+        if a > b:
+            raise CronError("%s range runs backwards: %s" % (what, part))
+        vals.update(range(a, b + 1, step))
+    return vals, star
+
+
+def split_percent(cmd):
+    """Vixie rule: first unescaped % ends the command, the rest (with % -> newline) is stdin."""
+    out, i, stdin = [], 0, None
+    while i < len(cmd):
+        c = cmd[i]
+        if c == "\\" and i + 1 < len(cmd) and cmd[i + 1] == "%":
+            out.append("%")
+            i += 2
+            continue
+        if c == "%":
+            stdin = cmd[i + 1:].replace("\\%", "\0").replace("%", "\n").replace("\0", "%")
+            if not stdin.endswith("\n"):
+                stdin += "\n"
+            break
+        out.append(c)
+        i += 1
+    return "".join(out).rstrip(), stdin
+
+
+def parse_crontab(text):
+    """-> (jobs, errors).  A job is a dict; see the keys below."""
+    jobs, errors, env = [], [], {}
+    for n, raw in enumerate(text.replace("\r", "").split("\n"), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            if line[0].isalpha() or line[0] == "_":
+                name, sep, val = line.partition("=")
+                name = name.strip()
+                if not sep or not name.replace("_", "a").isalnum():
+                    raise CronError("not a valid environment assignment or job")
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                    val = val[1:-1]
+                env[name] = val
+                continue
+            job = {"line": n, "env": dict(env), "reboot": False}
+            if line.startswith("@"):
+                parts = line.split(None, 1)
+                if len(parts) < 2:
+                    raise CronError("no command")
+                macro, command = parts[0].lower(), parts[1]
+                if macro == "@reboot":
+                    job["reboot"] = True
+                    job["sched"] = "@reboot"
+                elif macro in ALIASES:
+                    job["sched"] = macro
+                    fields = ALIASES[macro].split()
+                else:
+                    raise CronError("unknown macro %s" % macro)
+            else:
+                parts = line.split(None, 5)
+                if len(parts) < 6:
+                    raise CronError("expected 5 time fields and a command")
+                fields, command = parts[:5], parts[5]
+                job["sched"] = " ".join(fields)
+            job["command"], job["stdin"] = split_percent(command)
+            if not job["command"]:
+                raise CronError("no command")
+            if not job["reboot"]:
+                mi, _ = parse_field(fields[0], 0, 59, what="minute")
+                hr, _ = parse_field(fields[1], 0, 23, what="hour")
+                dom, dom_star = parse_field(fields[2], 1, 31, what="day-of-month")
+                mon, _ = parse_field(fields[3], 1, 12, dict(zip(MONTHS, range(1, 13))), "month")
+                dow, dow_star = parse_field(fields[4], 0, 7, dict(zip(DOWS, range(7))), "day-of-week")
+                dow = {d % 7 for d in dow}
+                job.update(minutes=sorted(mi), hours=sorted(hr), dom=sorted(dom), dom_star=dom_star,
+                           months=sorted(mon), dow=sorted(dow), dow_star=dow_star)
+                check_dates(job)
+            jobs.append(job)
+        except CronError as e:
+            errors.append("line %d: %s: %s" % (n, e, raw.strip()))
+    return jobs, errors
+
+
+def check_dates(job):
+    if job["dom_star"] and job["dow_star"]:
+        if len(job["dom"]) < 31 and len(job["dow"]) < 7:
+            raise CronError("day-of-month and day-of-week steps together are not supported")
+        return
+    if job["dom_star"] and len(job["dom"]) < 31:
+        raise CronError("a day-of-month step (*/n) combined with a day-of-week list means AND in "
+                        "cron, which Task Scheduler cannot express; use an explicit list")
+    if job["dow_star"] and len(job["dow"]) < 7:
+        raise CronError("a day-of-week step (*/n) combined with a day-of-month list means AND in "
+                        "cron, which Task Scheduler cannot express; use an explicit list")
+    if not job["dom_star"]:
+        longest = {2: 29, 4: 30, 6: 30, 9: 30, 11: 30}
+        if all(d > longest.get(m, 31) for m in job["months"] for d in job["dom"]) and job["dow_star"]:
+            raise CronError("that date never occurs")
+
+
+# ---------------------------------------------------------------------------- translation
+
+def arithmetic_runs(times):
+    """Cover a sorted set of minutes-of-day with runs (start, step, count): one repeating trigger each."""
+    remaining = set(times)
+    runs = []
+    while remaining:
+        order = sorted(remaining)
+        t0 = order[0]
+        best_n, best_d = 1, 0
+        for t in order[1:9]:
+            d = t - t0
+            n, cur = 1, t0
+            while cur + d in remaining:
+                cur += d
+                n += 1
+            if n > best_n:
+                best_n, best_d = n, d
+        for k in range(best_n):
+            remaining.discard(t0 + k * best_d)
+        runs.append((t0, best_d, best_n))
+    return runs
+
+
+def time_slots(job):
+    return arithmetic_runs([h * 60 + m for h in job["hours"] for m in job["minutes"]])
+
+
+def day_specs(job):
+    """The ScheduleBy* elements that select the days (several = union, as cron's dom/dow OR rule)."""
+    mon, dom, dow = job["months"], job["dom"], job["dow"]
+    all_months = len(mon) == 12
+
+    def months_xml():
+        return "<Months>%s</Months>" % "".join("<%s/>" % MONTH_XML[m - 1] for m in mon)
+
+    def dows_xml():
+        return "<DaysOfWeek>%s</DaysOfWeek>" % "".join("<%s/>" % DOW_XML[d] for d in dow)
+
+    def by_month(days):
+        return ("<ScheduleByMonth><DaysOfMonth>%s</DaysOfMonth>%s</ScheduleByMonth>"
+                % ("".join("<Day>%d</Day>" % d for d in days), months_xml()))
+
+    def by_dow():
+        if all_months:
+            return ("<ScheduleByWeek>%s<WeeksInterval>1</WeeksInterval></ScheduleByWeek>" % dows_xml())
+        return ("<ScheduleByMonthDayOfWeek><Weeks><Week>1</Week><Week>2</Week><Week>3</Week>"
+                "<Week>4</Week><Week>Last</Week></Weeks>%s%s</ScheduleByMonthDayOfWeek>"
+                % (dows_xml(), months_xml()))
+
+    if job["dom_star"] and job["dow_star"]:
+        if len(dom) < 31:
+            return [by_month(dom)]
+        if len(dow) < 7:
+            return [by_dow()]
+        if all_months:
+            return ["<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>"]
+        return [by_month(range(1, 32))]
+    specs = []
+    if not job["dom_star"]:
+        specs.append(by_month(dom))
+    if not job["dow_star"]:
+        specs.append(by_dow())
+    return specs
+
+
+def iso_minutes(n):
+    h, m = divmod(n, 60)
+    return "PT%s%s" % ("%dH" % h if h else "", "%dM" % m if m else "") if n else "PT0M"
+
+
+def trigger_xml(start_min, step, count, schedule, today):
+    boundary = "%sT%02d:%02d:00" % (today, start_min // 60, start_min % 60)
+    rep = ""
+    if count > 1:
+        rep = ("<Repetition><Interval>%s</Interval><Duration>%s</Duration>"
+               "<StopAtDurationEnd>false</StopAtDurationEnd></Repetition>"
+               % (iso_minutes(step), iso_minutes((count - 1) * step + 1)))
+    return ("<CalendarTrigger>%s<StartBoundary>%s</StartBoundary><Enabled>true</Enabled>%s"
+            "</CalendarTrigger>" % (rep, boundary, schedule))
+
+
+def job_triggers(job, win_user):
+    """-> list of trigger XML strings for one crontab entry."""
+    if job["reboot"]:
+        return ["<LogonTrigger><Enabled>true</Enabled><UserId>%s</UserId><Delay>PT30S</Delay>"
+                "</LogonTrigger>" % escape(win_user)]
+    today = datetime.date.today().isoformat()
+    out = [trigger_xml(t0, d, n, sched, today) for sched in day_specs(job) for (t0, d, n) in time_slots(job)]
+    if len(out) > MAX_TRIGGERS_PER_JOB:
+        raise CronError("schedule needs %d Task Scheduler triggers (limit %d); simplify it"
+                        % (len(out), MAX_TRIGGERS_PER_JOB))
+    return out
+
+
+def job_id(job, nth):
+    blob = json.dumps([SHIM_VERSION, job["sched"], job["command"], job["stdin"], job["env"], nth],
+                      sort_keys=True)
+    return hashlib.sha1(blob.encode()).hexdigest()[:10]
+
+
+def env_flag(job, name, default):
+    v = job["env"].get(name)
+    return default if v is None else v.strip().lower() in ("1", "yes", "true", "on", "y")
+
+
+def task_xml(job, triggers, user, jid, win_user, cmdline):
+    catchup = env_flag(job, "CYGCRON_CATCHUP", True)
+    wake = env_flag(job, "CYGCRON_WAKE", False)
+    runlevel = "HighestAvailable" if env_flag(job, "CYGCRON_ELEVATE", False) else "LeastPrivilege"
+    desc = "cygcron %s: %s %s" % (SHIM_VERSION, job["sched"], job["command"])
+    exe, args = cmdline
+    return """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>%s</Description></RegistrationInfo>
+  <Triggers>%s</Triggers>
+  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>%s</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>%s</StartWhenAvailable>
+    <WakeToRun>%s</WakeToRun>
+    <ExecutionTimeLimit>P1D</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments></Exec></Actions>
+</Task>
+""" % (escape(desc[:240]), "".join(triggers), runlevel, str(catchup).lower(), str(wake).lower(),
+       escape(exe), escape(args))
+
+
+def build_tasks(jobs, user):
+    """-> {task name: xml}, {job id: job record for the spool}.  Raises CronError."""
+    win_user = "%s\\%s" % (os.environ.get("USERDOMAIN", os.environ.get("COMPUTERNAME", "")),
+                           os.environ.get("USERNAME", user))
+    cmdline = launcher()
+    tasks, records, seen = {}, {}, {}
+    for job in jobs:
+        key = (job["sched"], job["command"], json.dumps(job["env"], sort_keys=True))
+        nth = seen[key] = seen.get(key, -1) + 1
+        jid = job_id(job, nth)
+        try:
+            trigs = job_triggers(job, win_user)
+        except CronError as e:
+            raise CronError("line %d: %s" % (job["line"], e))
+        chunks = [trigs[i:i + MAX_TRIGGERS_PER_TASK] for i in range(0, len(trigs), MAX_TRIGGERS_PER_TASK)]
+        for i, chunk in enumerate(chunks):
+            name = "%s\\%s\\%s%s" % (TASK_ROOT, user, jid, "" if len(chunks) == 1 else ".%d" % (i + 1))
+            tasks[name] = task_xml(job, chunk, user, jid, win_user,
+                                   (cmdline[0], "%s %s %s" % (cmdline[1], user, jid)))
+        records[jid] = {"id": jid, "line": job["line"], "sched": job["sched"], "command": job["command"],
+                        "stdin": job["stdin"], "env": job["env"]}
+    return tasks, records
+
+
+def winpath(p):
+    return subprocess.check_output(["cygpath", "-w", p]).decode().strip()
+
+
+def launcher():
+    """-> (Windows exe, argument prefix).  run.exe starts the Cygwin program with no console window.
+    Its argument handling drops quotes, so every token here must be free of spaces and quotes."""
+    py = os.path.realpath(sys.executable)
+    if os.path.exists(py + ".exe"):          # realpath of a Cygwin symlink can lack the .exe
+        py += ".exe"
+    runner = os.path.realpath(RUNNER)
+    for s in (py, runner):
+        if " " in s or '"' in s:
+            raise CronError("path contains a space/quote, which run.exe cannot pass: %s" % s)
+    run = shutil.which("run")
+    if run:
+        return winpath(os.path.realpath(run)), "-wait %s %s" % (py, runner)
+    return winpath(py), runner           # no run.exe: works, but a console window will flash
+
+
+# ---------------------------------------------------------------------------- Task Scheduler
+
+def schtasks(*args):
+    exe = shutil.which("schtasks") or "/cygdrive/c/Windows/System32/schtasks.exe"
+    p = subprocess.run([exe] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+def folder_tasks(user, verbose=False):
+    """Names (or csv rows when verbose) of the tasks in this user's folder."""
+    rc, out = schtasks("/query", "/tn", "%s\\%s\\" % (TASK_ROOT, user), "/fo", "csv",
+                       *(["/v"] if verbose else ["/nh"]))
+    if rc != 0:
+        return [] if verbose else set()
+    if verbose:
+        return [r for r in csv.DictReader(io.StringIO(out)) if r.get("TaskName") and r["TaskName"] != "TaskName"]
+    return {row[0] for row in csv.reader(io.StringIO(out)) if row}
+
+
+def register(name, xml, tmpdir):
+    fd, path = tempfile.mkstemp(suffix=".xml", dir=tmpdir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"\xff\xfe" + xml.encode("utf-16-le"))
+        rc, out = schtasks("/create", "/tn", name, "/xml", winpath(path), "/f")
+    finally:
+        os.unlink(path)
+    if rc != 0:
+        hint = ""
+        if "denied" in out.lower() and "HighestAvailable" in xml:
+            hint = ("\ncrontab: CYGCRON_ELEVATE jobs can only be registered from an elevated "
+                    "(Run as administrator) Cygwin shell, by a user who is an Administrator")
+        raise CronError("schtasks could not create %s: %s%s" % (name, out.strip(), hint))
+
+
+def sync(user, jobs, dry=False, verbose=False):
+    tasks, records = build_tasks(jobs, user)
+    have = folder_tasks(user)
+    new = sorted(set(tasks) - have)
+    gone = sorted(have - set(tasks))
+    if dry:
+        for name in sorted(tasks):
+            print("%s %s" % ("would create" if name in new else "unchanged   ", name))
+            if verbose:
+                print(tasks[name])
+        for name in gone:
+            print("would delete  %s" % name)
+        return
+    jobdir = os.path.join(SPOOL, "jobs", user)
+    ensure_dir(jobdir)
+    tmpdir = os.path.join(SPOOL, "tmp")
+    ensure_dir(tmpdir)
+    for jid, rec in records.items():                      # the runner reads these
+        with open(os.path.join(jobdir, jid + ".json"), "w") as f:
+            json.dump(rec, f, indent=1)
+    errors = []
+    for name in new:
+        try:
+            register(name, tasks[name], tmpdir)
+        except CronError as e:
+            errors.append(str(e))
+    for name in gone:
+        rc, out = schtasks("/delete", "/tn", name, "/f")
+        if rc != 0:
+            errors.append("could not delete %s: %s" % (name, out.strip()))
+    for fn in os.listdir(jobdir):                         # drop job files nobody refers to
+        if fn.endswith(".json") and fn[:-5] not in records:
+            os.unlink(os.path.join(jobdir, fn))
+    if not tasks:
+        schtasks("/delete", "/tn", "%s\\%s" % (TASK_ROOT, user), "/f")
+    if errors:
+        raise CronError("\n".join(errors))
+
+
+# ---------------------------------------------------------------------------- commands
+
+def me():
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def ensure_dir(path):
+    """mkdir -p, mode 700.  The explicit chmod matters on Cygwin: a directory created under a
+    folder with an unusual inherited ACL (e.g. /var/spool here) can otherwise lock out its owner."""
+    if not os.path.isdir(path):
+        ensure_dir(os.path.dirname(path))
+        os.mkdir(path)
+        os.chmod(path, 0o700)
+
+
+def spool_file(user):
+    return os.path.join(SPOOL, "crontabs", user)
+
+
+def read_text(path):
+    return sys.stdin.read() if path == "-" else open(path, encoding="utf-8", errors="replace").read()
+
+
+def install(user, text, dry=False, verbose=False):
+    jobs, errors = parse_crontab(text)
+    if errors:
+        for e in errors:
+            print("crontab: error in %s" % e, file=sys.stderr)
+        raise CronError("errors in crontab file, can't install")
+    if dry:
+        sync(user, jobs, dry=True, verbose=verbose)
+        return
+    ensure_dir(os.path.dirname(spool_file(user)))
+    with open(spool_file(user), "w", newline="\n") as f:
+        f.write(text.replace("\r", "").rstrip("\n") + "\n")
+    os.chmod(spool_file(user), 0o600)
+    sync(user, jobs)
+    print("crontab: installed %d job(s) as Task Scheduler tasks under %s\\%s\\" % (len(jobs), TASK_ROOT, user))
+
+
+def cmd_edit(user):
+    cur = open(spool_file(user)).read() if os.path.exists(spool_file(user)) else ""
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    fd, path = tempfile.mkstemp(prefix="crontab.", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(cur)
+        while True:
+            if subprocess.call(shlex.split(editor) + [path]) != 0:
+                raise CronError("the editor exited with an error; crontab unchanged")
+            new = open(path).read()
+            if new == cur:
+                print("crontab: no changes made to crontab")
+                return
+            _, errors = parse_crontab(new)
+            if not errors:
+                break
+            for e in errors:
+                print("crontab: error in %s" % e, file=sys.stderr)
+            if input("crontab: errors in crontab file. Retry the same edit? (y/n) ").strip().lower() != "y":
+                raise CronError("crontab unchanged")
+        install(user, new)
+    finally:
+        os.unlink(path)
+
+
+def cmd_remove(user, prompt):
+    if prompt and input("crontab: really delete %s's crontab? (y/n) " % user).strip().lower() != "y":
+        return
+    if not os.path.exists(spool_file(user)):
+        raise CronError("no crontab for %s" % user)
+    os.unlink(spool_file(user))
+    sync(user, [])
+    shutil.rmtree(os.path.join(SPOOL, "jobs", user), ignore_errors=True)
+
+
+def cmd_status(user):
+    rows = folder_tasks(user, verbose=True)
+    if not rows:
+        print("no Task Scheduler tasks for %s under %s\\%s\\" % (user, TASK_ROOT, user))
+        return
+    print("%-12s %-19s %-19s %-11s %s" % ("TASK", "NEXT RUN", "LAST RUN", "LAST RESULT", "SCHEDULE AND COMMAND"))
+    for r in sorted(rows, key=lambda r: r["TaskName"]):
+        name = r["TaskName"].rsplit("\\", 1)[-1]
+        desc = ""
+        try:                               # (the task's own Comment is mangled by schtasks' CSV)
+            with open(os.path.join(SPOOL, "jobs", user, name.split(".")[0] + ".json")) as f:
+                rec = json.load(f)
+            desc = "%s %s" % (rec["sched"], rec["command"])
+        except (OSError, ValueError):
+            pass
+        print("%-12s %-19s %-19s %-11s %s" % (name, r.get("Next Run Time", ""),
+              r.get("Last Run Time", ""), r.get("Last Result", ""), desc))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="crontab", add_help=True, description=__doc__.split("\n\n")[0])
+    ap.add_argument("file", nargs="?", help="crontab file to install ('-' = stdin)")
+    ap.add_argument("-u", dest="user", help="user (only your own is supported)")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("-l", action="store_true", help="list the crontab")
+    g.add_argument("-e", action="store_true", help="edit the crontab")
+    g.add_argument("-r", action="store_true", help="remove the crontab and its tasks")
+    g.add_argument("-T", action="store_true", help="test syntax only")
+    g.add_argument("-s", "--status", action="store_true", help="show the scheduled tasks")
+    g.add_argument("--sync", action="store_true", help="re-register tasks from the stored crontab")
+    ap.add_argument("-i", action="store_true", help="prompt before -r")
+    ap.add_argument("--dry-run", action="store_true", help="show what would be registered")
+    ap.add_argument("-v", action="store_true", help="with --dry-run, print the task XML")
+    a = ap.parse_args()
+    user = me()
+    if a.user and a.user != user:
+        raise CronError("only your own crontab (%s) can be managed" % user)
+    if a.l:
+        if not os.path.exists(spool_file(user)):
+            raise CronError("no crontab for %s" % user)
+        sys.stdout.write(open(spool_file(user)).read())
+    elif a.e:
+        cmd_edit(user)
+    elif a.r:
+        cmd_remove(user, a.i)
+    elif a.status:
+        cmd_status(user)
+    elif a.sync:
+        if not os.path.exists(spool_file(user)):
+            raise CronError("no crontab for %s" % user)
+        jobs, errors = parse_crontab(open(spool_file(user)).read())
+        if errors:
+            raise CronError("stored crontab has errors:\n" + "\n".join(errors))
+        sync(user, jobs, dry=a.dry_run, verbose=a.v)
+    elif a.T:
+        _, errors = parse_crontab(read_text(a.file or "-"))
+        for e in errors:
+            print("crontab: error in %s" % e, file=sys.stderr)
+        if errors:
+            sys.exit(1)
+        print("crontab: syntax ok")
+    elif a.file:
+        install(user, read_text(a.file), dry=a.dry_run, verbose=a.v)
+    else:
+        ap.print_usage(sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except CronError as e:
+        print("crontab: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)
