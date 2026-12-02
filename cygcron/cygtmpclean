@@ -46,7 +46,7 @@ DEFAULTS = {
             "exclude": "lastlog faillog utmp wtmp btmp *.gz *.bz2 *.xz *.zip *.old *~ *.[0-9] *.[0-9][0-9]"},
     "run": {"enabled": "yes", "dirs": "/var/run /run", "x11": "yes"},
     "core": {"enabled": "yes", "paths": "~", "patterns": "*.stackdump", "maxage": "7d", "depth": "1"},
-    "cache": {"enabled": "yes", "paths": "/var/cache/man:30d"},
+    "cache": {"enabled": "yes", "paths": "/var/cache/man:30d", "patterns": "*.gz"},
     "user": {"enabled": "no", "paths": "~/.local/share/Trash:30d ~/.cache/thumbnails:30d"},
 }
 ALLOWED = ("/tmp", "/var/tmp", "/var/log", "/var/cache", "/var/run", "/run", "/var/lock", "/var/spool",
@@ -209,7 +209,8 @@ def mod_cache(cp, cl, st):
         if not root_ok(path) or root_ok(path) == "home":
             st.notes.append("cache: refusing root %s" % path)
             continue
-        cl.tree(P(path), parse_age(age or "30d"))
+        # only cached cat pages, like Debian's man-db job; never the index.db files (man -k / apropos)
+        cl.tree(P(path), parse_age(age or "30d"), patterns=words(cp["cache"]["patterns"]))
 
 
 def mod_user(cp, cl, st):

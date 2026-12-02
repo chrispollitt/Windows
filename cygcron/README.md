@@ -99,7 +99,7 @@ elevated run, as that needs a UAC prompt.*
 | `log` | rotate + gzip `/var/log` weekly or over 10M, keep 4, drop archives >120d (logrotate) | on |
 | `run` | remove `*.pid` of dead processes, stale `/tmp/.X*-lock` + socket (boot-time `/run` clean) | on |
 | `core` | `*.stackdump` older than 7d in `$HOME` | on |
-| `cache` | `/var/cache/man` older than 30d (man-db cron job) | on |
+| `cache` | cached `*.gz` man pages in `/var/cache/man` older than 30d (man-db cron job; `index.db` is kept) | on |
 | `user` | `~/.local/share/Trash`, `~/.cache/thumbnails` older than 30d | off |
 
 `cygtmpclean -n` (dry run), `-v` (list every action), `--only tmp,log`, `--show-config`; settings in
