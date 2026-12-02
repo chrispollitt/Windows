@@ -84,5 +84,41 @@ printf '[tmp]\npaths = /home/chris:1d /etc:1d\n' > etc.conf
 "$clean" -c /etc.conf --only tmp 2>&1 | grep -c refusing | grep -q 2 && echo "ok    refuses /home and /etc" || { echo "FAIL  allow-list"; fail=$((fail+1)); }
 t "home file still there"          '[ -e home/chris/precious.txt ]'
 
+echo "--- win module: Windows env vars pointed at a sandbox profile (the real %TEMP% is never involved)"
+W=$S/winprof; T=$W/AppData/Local/Temp; D=$W/AppData/Local/CrashDumps
+mkdir -p $T/olddir $T/mixdir $T/_MEI12345 $T/claude $T/Low $D $S/other
+old=$((real-40*86400))
+for f in $T/old.tmp $T/inuse.tmp $T/olddir/a $T/mixdir/old $T/_MEI12345/x $T/claude/y $D/old.dmp $D/old.txt $S/other/old.tmp; do
+    echo x > $f; touch_at $old $f; done
+touch_at $old $T/olddir
+young=$((CYGTMPCLEAN_NOW - 86400))       # (the clock was moved on by the log test above)
+echo x > $T/young.tmp; touch_at $young $T/young.tmp
+echo x > $T/mixdir/new; touch_at $young $T/mixdir/new
+echo x > $D/young.dmp; touch_at $young $D/young.dmp
+printf '[general]\nlog=%s/win.log\nstate=%s/win.state\n' $S $S > $S/win.conf
+export USERPROFILE=$(cygpath -w $W) LOCALAPPDATA=$(cygpath -w $W/AppData/Local) TEMP=$(cygpath -w $T)
+exec 3< $T/inuse.tmp                       # hold a file open, as an application would
+w() { env -u CYGTMPCLEAN_ROOT "$clean" -c $S/win.conf --only win "$@" 2>&1; }
+w -n | tail -1
+t "win dry run removes nothing"    '[ -e $T/old.tmp ] && [ -e $D/old.dmp ]'
+w
+t "old temp file removed"          '[ ! -e $T/old.tmp ]'
+t "young temp file kept"           '[ -e $T/young.tmp ]'
+t "file held open is kept"         '[ -e $T/inuse.tmp ]'
+t "old empty dir removed"          '[ ! -e $T/olddir ]'
+t "dir with young file kept"       '[ -e $T/mixdir/new ] && [ ! -e $T/mixdir/old ]'
+t "_MEI*, claude, Low excluded"    '[ -e $T/_MEI12345/x ] && [ -e $T/claude/y ] && [ -d $T/Low ]'
+t "only *.dmp in CrashDumps"       '[ ! -e $D/old.dmp ] && [ -e $D/old.txt ] && [ -e $D/young.dmp ]'
+exec 3<&-
+w >/dev/null; t "file removed once closed"  '[ ! -e $T/inuse.tmp ]'
+echo x > $T/old2.tmp; touch_at $old $T/old2.tmp
+cp $S/win.conf $S/win-bad.conf; printf '[win]\npaths = %%USERPROFILE%%/../other:1d /tmp:1d\n' >> $S/win-bad.conf
+out=$(env -u CYGTMPCLEAN_ROOT "$clean" -c $S/win-bad.conf --only win 2>&1); echo "$out" | head -3
+t "roots outside the allow-list refused" 'echo "$out" | grep -c "refusing root" | grep -q 2 && [ -e $S/other/old.tmp ]'
+head -c 3000000 /dev/zero > $T/big.tmp; touch_at $old $T/big.tmp; echo x > $T/old3.tmp; touch_at $old $T/old3.tmp
+sed -i '$a [win]\nmax_remove_mib=1' $S/win.conf
+out=$(w); echo "$out" | head -2
+t "removal limit stops deleting"   'echo "$out" | grep -q "limit" && [ -e $T/big.tmp ]'
+
 echo
 [ $fail -eq 0 ] && echo "all tests passed" || { echo "$fail failure(s)"; exit 1; }
