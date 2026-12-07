@@ -42,8 +42,9 @@ and day-of-week both restricted means OR, as in cron.
   single trigger); `*/7`-style schedules that restart every hour become one trigger per hour. A task
   is limited to 40 triggers, so big schedules are split over several tasks. Verified against a
   reference cron simulator and Task Scheduler's own "next run" (`test_cygcron.py --live`).
-* When a task fires it runs `run.exe -wait python3 cygcron-run <user> <jobid>`. `run.exe` is Cygwin's
-  no-console launcher, so no window flashes. `cygcron-run` reads the job from
+* When a task fires it runs `ptyw.exe python3 cygcron-run <user> <jobid>`. `ptyw.exe` (`C:\Windows\ptyw.exe`)
+  runs a console program on a hidden pseudo console, waits for it and passes on its exit code, so no
+  window flashes. Without `ptyw.exe` on the PATH the task runs python directly and a console window flashes. `cygcron-run` reads the job from
   `/var/spool/cron/jobs/<user>/<jobid>.json` (the command never goes through Windows quoting).
 * Job environment is cron's: `HOME LOGNAME USER` from passwd, `SHELL=/bin/sh`, `PATH` =
   `/usr/local/bin:/usr/bin:/bin` plus the Windows PATH; the crontab's own `NAME=value` lines override
@@ -86,8 +87,8 @@ elevated run, as that needs a UAC prompt.*
 * Overlap: a job still running when its next time comes is skipped (not started twice). A job is
   stopped after 24 h.
 * Windows only has minute resolution, and a missed run is caught up at most once.
-* `run.exe` drops arguments containing spaces/quotes, so the Python interpreter and `cygcron-run`
-  paths must not contain spaces.
+* The Python interpreter and `cygcron-run` paths must not contain spaces (the task's argument string is
+  kept free of quoting).
 * New directories under `/var/spool` need an explicit `chmod` on this machine (an inherited ACL
   otherwise locks out their owner); `crontab` does that itself.
 
