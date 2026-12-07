@@ -3,8 +3,8 @@
 
 There is no cron daemon.  `crontab file` parses a normal (Vixie-style) crontab, keeps a copy in
 the spool, and translates every entry into one or more Windows scheduled tasks under the task
-folder \\Cygcron\\<user>\\.  Each task starts `cygcron-run <user> <jobid>` (hidden, via Cygwin's
-run.exe), which runs the command with cron's environment rules and logs the result.
+folder \\Cygcron\\<user>\\.  Each task starts `cygcron-run <user> <jobid>` (hidden, via ptyw.exe,
+the ConPTY launcher in C:\\Windows), which runs the command with cron's environment rules and logs the result.
 
 Usage:  crontab [-u user] file | -        install a crontab from a file (or stdin)
         crontab [-u user] -l | -e | -r [-i]  list / edit / remove
@@ -344,19 +344,20 @@ def winpath(p):
 
 
 def launcher():
-    """-> (Windows exe, argument prefix).  run.exe starts the Cygwin program with no console window.
-    Its argument handling drops quotes, so every token here must be free of spaces and quotes."""
+    """-> (Windows exe, argument prefix).  ptyw.exe (C:\\Windows\\ptyw.exe) runs the Cygwin program on a hidden
+    pseudo console, waits for it and returns its exit code, so no console window shows.
+    Every token here is kept free of spaces and quotes so the task's argument string stays trivial."""
     py = os.path.realpath(sys.executable)
     if os.path.exists(py + ".exe"):          # realpath of a Cygwin symlink can lack the .exe
         py += ".exe"
     runner = os.path.realpath(RUNNER)
     for s in (py, runner):
         if " " in s or '"' in s:
-            raise CronError("path contains a space/quote, which run.exe cannot pass: %s" % s)
-    run = shutil.which("run")
-    if run:
-        return winpath(os.path.realpath(run)), "-wait %s %s" % (py, runner)
-    return winpath(py), runner           # no run.exe: works, but a console window will flash
+            raise CronError("path contains a space/quote: %s" % s)
+    ptyw = shutil.which("ptyw")
+    if ptyw:
+        return winpath(os.path.realpath(ptyw)), "%s %s" % (winpath(py), runner)
+    return winpath(py), runner           # no ptyw.exe: works, but a console window will flash
 
 
 # ---------------------------------------------------------------------------- Task Scheduler
